@@ -1,37 +1,273 @@
-﻿using System.Collections;
+﻿using System;
 using System.Collections.Generic;
-using UnityEngine;
-using System;
 using System.Globalization;
-using UnityEngine.UIElements;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using UnityEngine;
 
-public class SceneFromFile : MonoBehaviour {
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
-    public string fileName = "SceneData06";
+public class SceneFromFile : MonoBehaviour
+{
     const int nOfTriLists = 8;
+
     List<GameObject> geomObjList = new List<GameObject>();
     List<GameObject> pointList = new List<GameObject>();
     List<Transform>[] linesList = new List<Transform>[nOfTriLists];
     List<Vector3>[] trianglesListArray = new List<Vector3>[nOfTriLists];
+
     public Material[] materials = new Material[nOfTriLists];
-    public Material pointMaterial; 
+    public Material pointMaterial;
     public GameObject pointObj;
     public Transform pointCloud, edgeMesh;
     public float sceneScale = 3.0f;
+    [Header("Camera reset after loading")]
+    public Camera sceneCamera;
 
     bool firstPoint = true;
     Vector3 baseVect = Vector3.zero;
-    void checkBase (ref Vector3 vect)
+    string[] substr;
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+    [DllImport("__Internal")]
+    private static extern void OpenTextFileDialog();
+#endif
+
+#if UNITY_STANDALONE_WIN && !UNITY_EDITOR
+    // Native Windows "Open File" dialog. No third-party package required.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct OPENFILENAME
+    {
+        public int lStructSize;
+        public IntPtr hwndOwner;
+        public IntPtr hInstance;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpstrFilter;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpstrCustomFilter;
+
+        public int nMaxCustFilter;
+        public int nFilterIndex;
+        public StringBuilder lpstrFile;
+        public int nMaxFile;
+        public StringBuilder lpstrFileTitle;
+        public int nMaxFileTitle;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpstrInitialDir;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpstrTitle;
+
+        public int Flags;
+        public short nFileOffset;
+        public short nFileExtension;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpstrDefExt;
+
+        public IntPtr lCustData;
+        public IntPtr lpfnHook;
+
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpTemplateName;
+
+        public IntPtr pvReserved;
+        public int dwReserved;
+        public int FlagsEx;
+    }
+
+    private const int OFN_NOCHANGEDIR = 0x00000008;
+    private const int OFN_PATHMUSTEXIST = 0x00000800;
+    private const int OFN_FILEMUSTEXIST = 0x00001000;
+    private const int OFN_EXPLORER = 0x00080000;
+
+    [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetOpenFileNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetOpenFileName(ref OPENFILENAME ofn);
+#endif
+
+    void Start()
+    {
+        QualitySettings.vSyncCount = 0;
+        Application.targetFrameRate = 20;
+
+        for (int i = 0; i < nOfTriLists; i++)
+        {
+            trianglesListArray[i] = new List<Vector3>();
+            linesList[i] = new List<Transform>();
+        }
+
+        // Файл теперь выбирается пользователем кнопкой SelectFile().
+        // Автоматической загрузки из Resources больше нет.
+    }
+
+    // Назначь этот метод событию OnClick кнопки Unity UI.
+    public void SelectFile()
+    {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        // Вызов должен происходить непосредственно из пользовательского клика.
+        OpenTextFileDialog();
+
+#elif UNITY_EDITOR
+        string path = EditorUtility.OpenFilePanel(
+            "Выберите файл сцены", "", "log");
+
+        if (!string.IsNullOrEmpty(path))
+            LoadFileFromDisk(path);
+
+#elif UNITY_STANDALONE_WIN
+        string path = OpenWindowsFileDialog();
+
+        if (!string.IsNullOrEmpty(path))
+            LoadFileFromDisk(path);
+
+#else
+        Debug.LogError("Выбор внешнего файла реализован для Unity Editor, Windows и WebGL.");
+#endif
+    }
+
+#if UNITY_STANDALONE_WIN && !UNITY_EDITOR
+    private string OpenWindowsFileDialog()
+    {
+        OPENFILENAME ofn = new OPENFILENAME();
+
+        StringBuilder fileName = new StringBuilder(32768);
+
+        ofn.lStructSize = Marshal.SizeOf(typeof(OPENFILENAME));
+        ofn.lpstrFilter = "Текстовые файлы (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0";
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = fileName;
+        ofn.nMaxFile = fileName.Capacity;
+        ofn.lpstrFileTitle = new StringBuilder(1024);
+        ofn.nMaxFileTitle = ofn.lpstrFileTitle.Capacity;
+        ofn.lpstrInitialDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        ofn.lpstrTitle = "Выберите файл сцены";
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST |
+                    OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        if (GetOpenFileName(ref ofn))
+            return ofn.lpstrFile.ToString();
+
+        // Возврат пустой строки означает отмену выбора
+        // либо закрытие системного диалога.
+        return null;
+    }
+#endif
+
+    private void LoadFileFromDisk(string path)
+    {
+        try
+        {
+            string content = File.ReadAllText(path, Encoding.UTF8);
+            OnTextFileLoaded(content);
+        }
+        catch (Exception e)
+        {
+            OnTextFileError("Не удалось прочитать файл: " + e.Message);
+        }
+    }
+
+    // Этот метод вызывается JavaScript в WebGL.
+    // В Editor/Windows его вызывает LoadFileFromDisk().
+    public void OnTextFileLoaded(string content)
+    {
+        if (string.IsNullOrEmpty(content))
+        {
+            OnTextFileError("Выбранный файл пуст.");
+            return;
+        }
+
+        try
+        {
+            ResetParsedScene();
+            ReadStrings(content);
+            ResetCamera();
+            Debug.Log("Файл сцены успешно загружен.");
+        }
+        catch (Exception e)
+        {
+            OnTextFileError("Ошибка разбора файла: " + e.Message);
+        }
+    }
+
+    public void OnTextFileError(string error)
+    {
+        Debug.LogError("SceneFromFile: " + error);
+    }
+
+    private void ResetCamera()
+    {
+        // Если камера не назначена в Inspector, ищем Main Camera.
+        Camera cam = sceneCamera != null ? sceneCamera : Camera.main;
+
+        if (cam == null)
+        {
+            Debug.LogWarning("SceneFromFile: камера не назначена и Camera.main не найдена.");
+            return;
+        }
+
+        // Важно сбросить не только Transform, но и сохранённые координаты
+        // сглаживания в FlyThrough, иначе FixedUpdate вернёт камеру назад.
+        FlyThrough flyThrough = cam.GetComponent<FlyThrough>();
+        if (flyThrough == null)
+            flyThrough = cam.GetComponentInParent<FlyThrough>();
+
+        if (flyThrough != null)
+            flyThrough.ResetCamera();
+        else
+        {
+            cam.transform.position = Vector3.zero;
+            cam.transform.rotation = Quaternion.identity;
+        }
+    }
+
+    private void ResetParsedScene()
+    {
+        foreach (GameObject obj in geomObjList)
+            if (obj != null) Destroy(obj);
+
+        foreach (GameObject point in pointList)
+            if (point != null) Destroy(point);
+
+        for (int i = 0; i < nOfTriLists; i++)
+        {
+            foreach (Transform line in linesList[i])
+                if (line != null) Destroy(line.gameObject);
+
+            linesList[i].Clear();
+            trianglesListArray[i].Clear();
+        }
+
+        if (pointCloud != null)
+            Destroy(pointCloud.gameObject);
+
+        geomObjList.Clear();
+        pointList.Clear();
+        pointCloud = null;
+
+        firstPoint = true;
+        baseVect = Vector3.zero;
+    }
+
+    void checkBase(ref Vector3 vect)
     {
         if (firstPoint)
         {
             firstPoint = false;
             baseVect = vect;
-        } 
+        }
+
         vect -= baseVect;
     }
 
-    void makeObject(int n) {
+    void makeObject(int n)
+    {
         GameObject geomObj = new GameObject("GeomObj" + geomObjList.Count.ToString());
         geomObj.transform.localRotation = Quaternion.identity;
         geomObj.AddComponent<MeshFilter>();
@@ -40,7 +276,8 @@ public class SceneFromFile : MonoBehaviour {
         Vector3[] newVertices = new Vector3[trianglesListArray[n].Count];
         int[] newTriangles = new int[trianglesListArray[n].Count];
 
-        for (int i = 0; i < trianglesListArray[n].Count; i++) {
+        for (int i = 0; i < trianglesListArray[n].Count; i++)
+        {
             newVertices[i] = trianglesListArray[n][i];
             newTriangles[i] = i;
         }
@@ -57,29 +294,33 @@ public class SceneFromFile : MonoBehaviour {
         geomObj.AddComponent<MeshRenderer>();
         geomObj.GetComponent<MeshRenderer>().material = materials[n];
 
-        foreach(Transform line in linesList[n]) {
+        foreach (Transform line in linesList[n])
             line.transform.SetParent(geomObj.transform);
-        }
-        linesList[n].Clear();
 
+        linesList[n].Clear();
         geomObjList.Add(geomObj);
     }
 
-    void startPointCloud() {
+    void startPointCloud()
+    {
         GameObject go = new GameObject("Point Cloud ");
         go.transform.position = Vector3.zero;
         go.transform.rotation = Quaternion.identity;
         pointCloud = go.transform;
     }
 
-    int parseInt(string str) {
+    int parseInt(string str)
+    {
         IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
         return int.Parse(str, provider);
     }
-    void addTriangle(int n) {
+
+    void addTriangle(int n)
+    {
         IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
 
-        for (int j = 1; j <= 3; j++) {
+        for (int j = 1; j <= 3; j++)
+        {
             Vector3 vert = new Vector3();
             string[] substr_loc = substr[j].Split('(', ';', ')');
             vert.x = float.Parse(substr_loc[1], provider);
@@ -92,7 +333,9 @@ public class SceneFromFile : MonoBehaviour {
             trianglesListArray[n].Add(vert);
         }
     }
-    void addLine(int n) {
+
+    void addLine(int n)
+    {
         Transform line = Instantiate(edgeMesh, new Vector3(0, 0, 0), Quaternion.identity);
 
         IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
@@ -122,7 +365,8 @@ public class SceneFromFile : MonoBehaviour {
         linesList[n].Add(line);
     }
 
-    void createPoint() {
+    void createPoint()
+    {
         IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
 
         Vector3 vert = new Vector3();
@@ -139,59 +383,45 @@ public class SceneFromFile : MonoBehaviour {
         GameObject point = Instantiate(pointObj, vert, Quaternion.identity, pointCloud);
         point.transform.localScale = new Vector3(scale, scale, scale);
         point.GetComponent<MeshRenderer>().material = pointMaterial;
-        // point.GetComponent<MeshFilter>().mesh.RecalculateBounds();
 
         pointList.Add(point);
     }
 
-    string[] substr;
-
-    void readStrings() {
-        TextAsset textFile = Resources.Load<TextAsset>(fileName);
-        string wholeFile = textFile.text;
+    private void ReadStrings(string wholeFile)
+    {
         string[] fLines = wholeFile.Split('\r', '\n');
-        for (int i = 0; i < fLines.Length; i++) {
-            if (fLines[i].Length >= 27) {
+
+        for (int i = 0; i < fLines.Length; i++)
+        {
+            if (fLines[i].Length >= 27)
                 fLines[i] = fLines[i].Remove(0, 27);
-            }
-            if (fLines[i].Length == 0) continue;
+
+            if (fLines[i].Length == 0)
+                continue;
+
             substr = fLines[i].Split('\t');
 
-            if (substr[0] == "3D_object") {
+            if (substr[0] == "3D_object")
                 trianglesListArray[parseInt(substr[1])].Clear();
-            }
-            if (substr[0] == "point_cloud") {
+
+            if (substr[0] == "point_cloud")
                 startPointCloud();
-            }
-            if (substr[0] == "triangle") {
+
+            if (substr[0] == "triangle")
                 addTriangle(parseInt(substr[4]));
-            }
-            if (substr[0] == "line") {
+
+            if (substr[0] == "line")
                 addLine(parseInt(substr[3]));
-            }
-            if (substr[0] == "point") {
+
+            if (substr[0] == "point")
                 createPoint();
-            }
-            if (substr[0] == "end") {
+
+            if (substr[0] == "end")
                 makeObject(parseInt(substr[1]));
-            }
         }
     }
 
-
-    // Start is called before the first frame update
-    void Start() {
-        QualitySettings.vSyncCount = 0;
-        Application.targetFrameRate = 20;
-        for (int i = 0; i < nOfTriLists; i++) {
-            trianglesListArray[i] = new List<Vector3>();
-            linesList[i] = new List<Transform>();
-        }
-        readStrings();
-    }
-
-    // Update is called once per frame
-    void Update() {
-
+    void Update()
+    {
     }
 }

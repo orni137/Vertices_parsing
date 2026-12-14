@@ -21,6 +21,18 @@ public class FlyThrough : MonoBehaviour {
         newPos += shift;
     }
 
+    // Сбрасывает камеру и внутреннее состояние сглаживания.
+    // Вызывается после загрузки новой сцены.
+    public void ResetCamera () {
+        transform.position = Vector3.zero;
+        transform.rotation = Quaternion.identity;
+
+        newPos = transform.position;
+        newRot = transform.localRotation;
+        rotationX = 0.0f;
+        rotationY = 0.0f;
+    }
+
     void Start () {
         newRot = transform.localRotation;
         newPos = transform.position;
