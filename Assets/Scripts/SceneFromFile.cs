@@ -12,6 +12,32 @@ using UnityEditor;
 
 public class SceneFromFile : MonoBehaviour
 {
+    public readonly struct ImportedGeometryGroup
+    {
+        public readonly int GroupId;
+        public readonly int Occurrence;
+        public readonly int Sequence;
+        public readonly GameObject Root;
+
+        public ImportedGeometryGroup(int groupId, int occurrence, int sequence, GameObject root)
+        {
+            GroupId = groupId;
+            Occurrence = occurrence;
+            Sequence = sequence;
+            Root = root;
+        }
+    }
+
+    public IReadOnlyList<ImportedGeometryGroup> ImportedGroups { get; private set; } =
+        Array.Empty<ImportedGeometryGroup>();
+
+    public event Action<IReadOnlyList<ImportedGeometryGroup>> ImportedGroupsChanged;
+
+    private bool isLoading;
+    private int loadingPercent = -1;
+    private const int ProgressIntervalMs = 100;
+    private static readonly CultureInfo FileCulture = CultureInfo.GetCultureInfo("en-GB");
+
     const int nOfTriLists = 8;
 
     List<GameObject> geomObjList = new List<GameObject>();
@@ -45,37 +71,29 @@ public class SceneFromFile : MonoBehaviour
         public IntPtr hwndOwner;
         public IntPtr hInstance;
 
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrFilter;
-
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrCustomFilter;
+        public IntPtr lpstrFilter;
+        public IntPtr lpstrCustomFilter;
 
         public int nMaxCustFilter;
         public int nFilterIndex;
-        public StringBuilder lpstrFile;
+        public IntPtr lpstrFile;
         public int nMaxFile;
-        public StringBuilder lpstrFileTitle;
+        public IntPtr lpstrFileTitle;
         public int nMaxFileTitle;
 
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrInitialDir;
-
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrTitle;
+        public IntPtr lpstrInitialDir;
+        public IntPtr lpstrTitle;
 
         public int Flags;
         public short nFileOffset;
         public short nFileExtension;
 
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrDefExt;
+        public IntPtr lpstrDefExt;
 
         public IntPtr lCustData;
         public IntPtr lpfnHook;
 
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpTemplateName;
+        public IntPtr lpTemplateName;
 
         public IntPtr pvReserved;
         public int dwReserved;
@@ -87,9 +105,12 @@ public class SceneFromFile : MonoBehaviour
     private const int OFN_FILEMUSTEXIST = 0x00001000;
     private const int OFN_EXPLORER = 0x00080000;
 
-    [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetOpenFileNameW")]
+    [DllImport("comdlg32.dll", ExactSpelling = true, EntryPoint = "GetOpenFileNameW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetOpenFileName(ref OPENFILENAME ofn);
+
+    [DllImport("comdlg32.dll", ExactSpelling = true)]
+    private static extern uint CommDlgExtendedError();
 #endif
 
     void Start()
@@ -110,6 +131,9 @@ public class SceneFromFile : MonoBehaviour
     // Назначь этот метод событию OnClick кнопки Unity UI.
     public void SelectFile()
     {
+        if (isLoading)
+            return;
+
 #if UNITY_WEBGL && !UNITY_EDITOR
         // Вызов должен происходить непосредственно из пользовательского клика.
         OpenTextFileDialog();
@@ -137,36 +161,51 @@ public class SceneFromFile : MonoBehaviour
     {
         OPENFILENAME ofn = new OPENFILENAME();
 
-        StringBuilder fileName = new StringBuilder(32768);
+        try
+        {
+            ofn.lStructSize = Marshal.SizeOf(typeof(OPENFILENAME));
+            ofn.nMaxFile = 32768; // WinAPI counts UTF-16 characters, including the terminator.
+            ofn.lpstrFile = Marshal.AllocHGlobal(ofn.nMaxFile * sizeof(char));
+            Marshal.WriteInt16(ofn.lpstrFile, 0);
+            ofn.lpstrFilter = Marshal.StringToHGlobalUni(
+                "Логи (*.log)\0*.log\0Текстовые файлы (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0");
+            ofn.nFilterIndex = 1;
+            ofn.lpstrInitialDir = Marshal.StringToHGlobalUni(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+            ofn.lpstrTitle = Marshal.StringToHGlobalUni("Выберите файл сцены");
+            ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST |
+                        OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
-        ofn.lStructSize = Marshal.SizeOf(typeof(OPENFILENAME));
-        ofn.lpstrFilter = "Текстовые файлы (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0";
-        ofn.nFilterIndex = 1;
-        ofn.lpstrFile = fileName;
-        ofn.nMaxFile = fileName.Capacity;
-        ofn.lpstrFileTitle = new StringBuilder(1024);
-        ofn.nMaxFileTitle = ofn.lpstrFileTitle.Capacity;
-        ofn.lpstrInitialDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        ofn.lpstrTitle = "Выберите файл сцены";
-        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST |
-                    OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileName(ref ofn))
+                return Marshal.PtrToStringUni(ofn.lpstrFile);
 
-        if (GetOpenFileName(ref ofn))
-            return ofn.lpstrFile.ToString();
-
-        // Возврат пустой строки означает отмену выбора
-        // либо закрытие системного диалога.
-        return null;
+            uint error = CommDlgExtendedError();
+            if (error != 0)
+                Debug.LogError($"Не удалось открыть диалог выбора файла (Win32 0x{error:X}).");
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ofn.lpstrFile);
+            Marshal.FreeHGlobal(ofn.lpstrFilter);
+            Marshal.FreeHGlobal(ofn.lpstrInitialDir);
+            Marshal.FreeHGlobal(ofn.lpstrTitle);
+        }
     }
 #endif
 
-    private void LoadFileFromDisk(string path)
+    private async void LoadFileFromDisk(string path)
     {
+        OnTextFileReadStarted();
         try
         {
-            string content = File.ReadAllText(path, Encoding.UTF8);
+            var token = destroyCancellationToken;
+            await Awaitable.NextFrameAsync(token);
+            string content = await File.ReadAllTextAsync(path, Encoding.UTF8, token);
+            token.ThrowIfCancellationRequested();
             OnTextFileLoaded(content);
         }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
             OnTextFileError("Не удалось прочитать файл: " + e.Message);
@@ -175,7 +214,13 @@ public class SceneFromFile : MonoBehaviour
 
     // Этот метод вызывается JavaScript в WebGL.
     // В Editor/Windows его вызывает LoadFileFromDisk().
-    public void OnTextFileLoaded(string content)
+    public void OnTextFileReadStarted()
+    {
+        isLoading = true;
+        loadingPercent = -1;
+    }
+
+    public async void OnTextFileLoaded(string content)
     {
         if (string.IsNullOrEmpty(content))
         {
@@ -183,21 +228,32 @@ public class SceneFromFile : MonoBehaviour
             return;
         }
 
+        isLoading = true;
+        loadingPercent = 0;
+        IReadOnlyList<ImportedGeometryGroup> groups;
         try
         {
+            await Awaitable.NextFrameAsync(destroyCancellationToken);
             ResetParsedScene();
-            ReadStrings(content);
+            groups = await ReadStrings(content);
             ResetCamera();
             Debug.Log("Файл сцены успешно загружен.");
         }
+        catch (OperationCanceledException) { return; }
         catch (Exception e)
         {
+            groups = Array.Empty<ImportedGeometryGroup>();
             OnTextFileError("Ошибка разбора файла: " + e.Message);
         }
+
+        isLoading = false;
+        ImportedGroups = groups;
+        ImportedGroupsChanged?.Invoke(ImportedGroups);
     }
 
     public void OnTextFileError(string error)
     {
+        isLoading = false;
         Debug.LogError("SceneFromFile: " + error);
     }
 
@@ -266,7 +322,7 @@ public class SceneFromFile : MonoBehaviour
         vect -= baseVect;
     }
 
-    void makeObject(int n)
+    GameObject makeObject(int n)
     {
         GameObject geomObj = new GameObject("GeomObj" + geomObjList.Count.ToString());
         geomObj.transform.localRotation = Quaternion.identity;
@@ -299,6 +355,7 @@ public class SceneFromFile : MonoBehaviour
 
         linesList[n].Clear();
         geomObjList.Add(geomObj);
+        return geomObj;
     }
 
     void startPointCloud()
@@ -311,13 +368,12 @@ public class SceneFromFile : MonoBehaviour
 
     int parseInt(string str)
     {
-        IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
-        return int.Parse(str, provider);
+        return int.Parse(str, FileCulture);
     }
 
     void addTriangle(int n)
     {
-        IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
+        IFormatProvider provider = FileCulture;
 
         for (int j = 1; j <= 3; j++)
         {
@@ -338,7 +394,7 @@ public class SceneFromFile : MonoBehaviour
     {
         Transform line = Instantiate(edgeMesh, new Vector3(0, 0, 0), Quaternion.identity);
 
-        IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
+        IFormatProvider provider = FileCulture;
         Vector3 vert1 = new Vector3();
         string[] substr_loc = substr[1].Split('(', ';', ')');
         vert1.x = float.Parse(substr_loc[1], provider);
@@ -367,7 +423,7 @@ public class SceneFromFile : MonoBehaviour
 
     void createPoint()
     {
-        IFormatProvider provider = CultureInfo.CreateSpecificCulture("en-GB");
+        IFormatProvider provider = FileCulture;
 
         Vector3 vert = new Vector3();
         string[] substr_loc = substr[1].Split('(', ';', ')');
@@ -387,12 +443,23 @@ public class SceneFromFile : MonoBehaviour
         pointList.Add(point);
     }
 
-    private void ReadStrings(string wholeFile)
+    private async Awaitable<IReadOnlyList<ImportedGeometryGroup>> ReadStrings(string wholeFile)
     {
         string[] fLines = wholeFile.Split('\r', '\n');
+        var completedGroups = new List<(int GroupId, int FirstRecord, GameObject Root)>();
+        var firstTriangle = new int?[nOfTriLists];
+        var firstLine = new int?[nOfTriLists];
+        var token = destroyCancellationToken;
+        var budget = System.Diagnostics.Stopwatch.StartNew();
 
         for (int i = 0; i < fLines.Length; i++)
         {
+            if (i % 32 == 0 && budget.ElapsedMilliseconds >= ProgressIntervalMs)
+            {
+                loadingPercent = (int)(100L * i / fLines.Length);
+                await Awaitable.NextFrameAsync(token);
+                budget.Restart();
+            }
             if (fLines[i].Length >= 27)
                 fLines[i] = fLines[i].Remove(0, 27);
 
@@ -402,26 +469,70 @@ public class SceneFromFile : MonoBehaviour
             substr = fLines[i].Split('\t');
 
             if (substr[0] == "3D_object")
-                trianglesListArray[parseInt(substr[1])].Clear();
+            {
+                int groupId = parseInt(substr[1]);
+                trianglesListArray[groupId].Clear();
+                // A declaration clears triangles only. Buffered lines still belong to the next end.
+                firstTriangle[groupId] = null;
+            }
 
             if (substr[0] == "point_cloud")
                 startPointCloud();
 
             if (substr[0] == "triangle")
-                addTriangle(parseInt(substr[4]));
+            {
+                int groupId = parseInt(substr[4]);
+                addTriangle(groupId);
+                firstTriangle[groupId] ??= i;
+            }
 
             if (substr[0] == "line")
-                addLine(parseInt(substr[3]));
+            {
+                int groupId = parseInt(substr[3]);
+                addLine(groupId);
+                firstLine[groupId] ??= i;
+            }
 
             if (substr[0] == "point")
                 createPoint();
 
             if (substr[0] == "end")
-                makeObject(parseInt(substr[1]));
+            {
+                int groupId = parseInt(substr[1]);
+                GameObject root = makeObject(groupId);
+                int firstRecord = Math.Min(firstTriangle[groupId] ?? i, firstLine[groupId] ?? i);
+                completedGroups.Add((groupId, firstRecord, root));
+                firstTriangle[groupId] = null;
+                firstLine[groupId] = null;
+            }
         }
+
+        completedGroups.Sort((left, right) => left.FirstRecord.CompareTo(right.FirstRecord));
+        var occurrences = new int[nOfTriLists];
+        var groups = new List<ImportedGeometryGroup>(completedGroups.Count);
+        foreach (var group in completedGroups)
+        {
+            int occurrence = ++occurrences[group.GroupId];
+            group.Root.name = $"GeomObj_{group.GroupId}_{occurrence}";
+            groups.Add(new ImportedGeometryGroup(group.GroupId, occurrence, groups.Count + 1, group.Root));
+        }
+
+        return groups.AsReadOnly();
     }
 
-    void Update()
+    private void OnGUI()
     {
+        if (!isLoading)
+            return;
+
+        float width = Mathf.Min(240f, Screen.width);
+        var panel = new Rect((Screen.width - width) / 2f, (Screen.height - 64f) / 2f, width, 64f);
+        GUI.Box(panel, loadingPercent < 0 ? "Reading file…" : $"Loading objects… {loadingPercent}%");
+        var track = new Rect(panel.x + 16f, panel.y + 39f, width - 32f, 6f);
+        GUI.Box(track, GUIContent.none);
+        float fraction = loadingPercent < 0 ? 0.25f : loadingPercent / 100f;
+        float offset = loadingPercent < 0 ? Mathf.PingPong(Time.unscaledTime, 1f) * 0.75f : 0f;
+        GUI.DrawTexture(new Rect(track.x + offset * track.width, track.y, track.width * fraction, track.height),
+            Texture2D.whiteTexture);
     }
 }

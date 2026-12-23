@@ -9,6 +9,7 @@ mergeInto(LibraryManager.library, {
                 return;
 
             var reader = new FileReader();
+            SendMessage("SceneFromFile", "OnTextFileReadStarted");
 
             reader.onload = function () {
                 SendMessage(

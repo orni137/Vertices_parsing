@@ -64,7 +64,7 @@ public class FlyThrough : MonoBehaviour {
         transform.right * moveSpeed * mul * Input.GetAxis ("Horizontal") +
         transform.up * moveSpeed * mul * up;
         
-        transform.position = 0.9f*transform.position + 0.1f*newPos;
+        transform.position = 0.8f*transform.position + 0.2f*newPos;
     }
 
 }
